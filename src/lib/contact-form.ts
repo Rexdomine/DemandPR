@@ -229,6 +229,6 @@ function mapContactApiError(status: number): ContactSubmitResult {
     status: "error",
     code: "provider_error",
     message:
-      "The submission service could not confirm your enquiry. Your details remain in the form so you can try again.",
+      "We could not confirm that your enquiry was sent. Your details remain in the form so you can try again, or call us on the number shown on this page.",
   };
 }

@@ -2,10 +2,13 @@ import {
   brevoFetchTransport,
   createContactPostHandler,
   createContactRateLimiter,
+  logContactDelivery,
 } from "@/lib/contact-api";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// Two provider calls in sequence, each bounded at ten seconds.
+export const maxDuration = 30;
 
 const rateLimiter = createContactRateLimiter({
   maxClients: 5_000,
@@ -23,4 +26,5 @@ export const POST = createContactPostHandler({
   transport: brevoFetchTransport,
   now: Date.now,
   rateLimiter,
+  log: logContactDelivery,
 });

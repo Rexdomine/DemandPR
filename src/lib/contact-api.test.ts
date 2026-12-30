@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   brevoFetchTransport,
+  classifyBrevoFailure,
   createContactPostHandler,
   createContactRateLimiter,
+  logContactDelivery,
   type ContactApiDependencies,
 } from "./contact-api";
 
@@ -47,6 +49,7 @@ function request(body: unknown = validBody, init: RequestInit = {}) {
 
 function setup(overrides: Partial<ContactApiDependencies> = {}) {
   const transport = vi.fn().mockResolvedValue({ ok: true, status: 201 });
+  const log = vi.fn();
   const handler = createContactPostHandler({
     env,
     transport,
@@ -56,9 +59,10 @@ function setup(overrides: Partial<ContactApiDependencies> = {}) {
       maxRequests: 3,
       windowMs: 60_000,
     }),
+    log,
     ...overrides,
   });
-  return { handler, transport };
+  return { handler, transport, log };
 }
 
 async function json(response: Response) {
@@ -267,25 +271,216 @@ describe("contact API boundary", () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  it("does not return success when acknowledgement fails or provider transport throws", async () => {
-    const confirmationFailure = vi
+  it("confirms the enquiry without promising an email when only the acknowledgement fails", async () => {
+    const transport = vi
       .fn()
       .mockResolvedValueOnce({ ok: true, status: 201 })
       .mockResolvedValueOnce({ ok: false, status: 500 });
-    expect(
-      (await setup({ transport: confirmationFailure }).handler(request()))
-        .status,
-    ).toBe(502);
-    expect(confirmationFailure).toHaveBeenCalledTimes(2);
+    const result = await json(await setup({ transport }).handler(request()));
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe(200);
+    expect(result.body.message).toMatch(/has been sent to Demand PR/);
+    expect(result.body.message).toMatch(/may not arrive.*no need to submit/);
+    expect(result.body.message).not.toMatch(/on its way/);
+  });
 
-    const thrown = vi
+  it("returns a safe failure and a labelled log when the transport throws", async () => {
+    const timeout = new Error("private data");
+    timeout.name = "TimeoutError";
+    for (const [error, reason] of [
+      [new Error("provider response containing private data"), "network_error"],
+      [timeout, "timeout"],
+    ] as const) {
+      const transport = vi.fn().mockRejectedValue(error);
+      const { handler, log } = setup({ transport });
+      expect((await handler(request())).status).toBe(502);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls).toEqual([
+        [
+          {
+            event: "contact_delivery",
+            email: "internal",
+            outcome: "failed",
+            reason,
+          },
+        ],
+      ]);
+    }
+  });
+
+  it("logs each delivery without visitor data or the API key", async () => {
+    const transport = vi
       .fn()
-      .mockRejectedValue(
-        new Error("provider response containing private data"),
-      );
-    expect((await setup({ transport: thrown }).handler(request())).status).toBe(
-      502,
+      .mockResolvedValueOnce({ ok: true, status: 201, messageId: "<a@b.c>" })
+      .mockResolvedValueOnce({ ok: false, status: 402, reason: "no_credits" });
+    const { handler, log } = setup({ transport });
+    await handler(request());
+    expect(log.mock.calls.map(([event]) => event)).toEqual([
+      {
+        event: "contact_delivery",
+        email: "internal",
+        outcome: "accepted",
+        status: 201,
+        messageId: "<a@b.c>",
+      },
+      {
+        event: "contact_delivery",
+        email: "acknowledgement",
+        outcome: "failed",
+        status: 402,
+        reason: "no_credits",
+      },
+    ]);
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /ada|okafor|meridian|1234|test-api-key|example\.test/i,
     );
+  });
+
+  it("writes failures to the error log and acceptances to the info log", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    logContactDelivery({
+      event: "contact_delivery",
+      email: "internal",
+      outcome: "failed",
+      status: 401,
+      reason: "ip_not_authorised",
+    });
+    logContactDelivery({
+      event: "contact_delivery",
+      email: "internal",
+      outcome: "accepted",
+      status: 201,
+    });
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      '{"event":"contact_delivery","email":"internal","outcome":"failed","status":401,"reason":"ip_not_authorised"}',
+    );
+    expect(info).toHaveBeenCalledOnce();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [
+      401,
+      "unauthorized",
+      "We have detected you are using an unrecognised IP address 203.0.113.9.",
+      "ip_not_authorised",
+    ],
+    [401, "unauthorized", "Key not found", "api_key_rejected"],
+    [402, "not_enough_credits", "", "no_credits"],
+    [400, "not_enough_credits", "", "no_credits"],
+    [402, "account_under_validation", "", "account_not_active"],
+    [
+      403,
+      "permission_denied",
+      "SMTP account is not yet activated",
+      "account_not_active",
+    ],
+    [
+      400,
+      "invalid_parameter",
+      "Sending has been rejected because the sender x@y.z is not valid",
+      "sender_rejected",
+    ],
+    [400, "invalid_parameter", "email is not valid in to", "rejected"],
+    [403, "permission_denied", "Not allowed", "rejected"],
+    [
+      400,
+      "invalid_parameter",
+      "Your domain is not authenticated",
+      "sender_rejected",
+    ],
+    [429, "", "", "rate_limited"],
+    [503, "", "", "provider_unavailable"],
+  ])("labels Brevo %s %s (%s) as %s", (status, code, message, reason) => {
+    expect(classifyBrevoFailure(status, { code, message })).toBe(reason);
+  });
+
+  it("shortens display names to Brevo's limit and keeps the full name in the enquiry", async () => {
+    const fullName = `Ada ${"n".repeat(100)}`;
+    const { handler, transport } = setup();
+    expect((await handler(request({ ...validBody, fullName }))).status).toBe(
+      200,
+    );
+    const [internal, acknowledgement] = transport.mock.calls.map(
+      ([input]) => input.message,
+    );
+    expect(internal.replyTo.name).toHaveLength(70);
+    expect(acknowledgement.to[0].name).toHaveLength(70);
+    expect(internal.textContent).toContain(`Full name: ${fullName}`);
+  });
+
+  it("still confirms the enquiry when the acknowledgement call throws", async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, status: 201 })
+      .mockRejectedValueOnce(new Error("private data"));
+    const result = await json(await setup({ transport }).handler(request()));
+    expect(result.status).toBe(200);
+    expect(result.body.message).toMatch(/may not arrive/);
+  });
+
+  it("treats a 201 with an unreadable body or unexpected id as accepted, without logging the id", async () => {
+    for (const response of [
+      new Response("not json", { status: 201 }),
+      Response.json({ messageId: "ada lovelace\n<x>" }, { status: 201 }),
+    ]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      expect(
+        await brevoFetchTransport({
+          apiKey: "test-api-key-not-real",
+          message: {
+            sender: { email: "s@example.test", name: "S" },
+            to: [{ email: "r@example.test", name: "R" }],
+            subject: "Test",
+            htmlContent: "Test",
+            textContent: "Test",
+          },
+        }),
+      ).toEqual({ ok: true, status: 201 });
+    }
+  });
+
+  it("returns the message id on acceptance and only a label on rejection", async () => {
+    const message = {
+      sender: { email: "sender@example.test", name: "Demand PR Ltd" },
+      to: [{ email: "recipient@example.test", name: "Recipient" }],
+      subject: "Test",
+      htmlContent: "<p>Test</p>",
+      textContent: "Test",
+    };
+    const send = async (response: Response) => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      return brevoFetchTransport({ apiKey: "test-api-key-not-real", message });
+    };
+    expect(
+      await send(
+        Response.json(
+          { messageId: "<202607221620.1@smtp-relay.mailin.fr>" },
+          { status: 201 },
+        ),
+      ),
+    ).toEqual({
+      ok: true,
+      status: 201,
+      messageId: "<202607221620.1@smtp-relay.mailin.fr>",
+    });
+    expect(
+      await send(
+        Response.json(
+          {
+            code: "unauthorized",
+            message: "unrecognised IP address 203.0.113.9",
+          },
+          { status: 401 },
+        ),
+      ),
+    ).toEqual({ ok: false, status: 401, reason: "ip_not_authorised" });
+    expect(await send(new Response("<html>", { status: 502 }))).toEqual({
+      ok: false,
+      status: 502,
+      reason: "provider_unavailable",
+    });
   });
 
   it("applies a bounded per-client rate limit", async () => {
