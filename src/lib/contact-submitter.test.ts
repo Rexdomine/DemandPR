@@ -45,7 +45,7 @@ describe("contact API client adapter", () => {
     [400, "validation_error", /check the highlighted information/i],
     [429, "rate_limited", /wait.*try again/i],
     [503, "configuration_error", /temporarily unavailable/i],
-    [502, "provider_error", /could not confirm/i],
+    [502, "provider_error", /could not confirm.*call us/i],
   ])("maps HTTP %s safely", async (status, code, message) => {
     const fetcher = vi
       .fn()

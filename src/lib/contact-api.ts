@@ -7,6 +7,7 @@ import {
 
 const MAX_BODY_BYTES = 16_384;
 const MIN_COMPLETION_MS = 3_000;
+const BREVO_MAX_NAME_LENGTH = 70;
 const BREVO_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
 const interestLabels = new Map<string, string>(CONTACT_INTERESTS);
 
@@ -21,7 +22,30 @@ export type BrevoMessage = {
 export type BrevoTransport = (input: {
   apiKey: string;
   message: BrevoMessage;
-}) => Promise<{ ok: boolean; status: number }>;
+}) => Promise<BrevoResult>;
+export type BrevoResult = {
+  ok: boolean;
+  status: number;
+  messageId?: string;
+  reason?: BrevoFailureReason;
+};
+export type BrevoFailureReason =
+  | "ip_not_authorised"
+  | "api_key_rejected"
+  | "no_credits"
+  | "account_not_active"
+  | "sender_rejected"
+  | "rate_limited"
+  | "provider_unavailable"
+  | "rejected";
+export type ContactDeliveryEvent = {
+  event: "contact_delivery";
+  email: "internal" | "acknowledgement";
+  outcome: "accepted" | "failed";
+  status?: number;
+  messageId?: string;
+  reason?: BrevoFailureReason | "timeout" | "network_error";
+};
 export type ContactEnvironment = {
   BREVO_API_KEY?: string;
   BREVO_SENDER_EMAIL?: string;
@@ -37,6 +61,7 @@ export type ContactApiDependencies = {
   transport: BrevoTransport;
   now: () => number;
   rateLimiter: ContactRateLimiter;
+  log: (event: ContactDeliveryEvent) => void;
 };
 
 type RateEntry = { startedAt: number; count: number };
@@ -81,8 +106,60 @@ export const brevoFetchTransport: BrevoTransport = async ({
     body: JSON.stringify(message),
     signal: AbortSignal.timeout(10_000),
   });
-  return { ok: response.ok, status: response.status };
+  const body = await readProviderBody(response);
+  if (response.ok) {
+    return {
+      ok: true,
+      status: response.status,
+      ...(isMessageId(body.messageId) ? { messageId: body.messageId } : {}),
+    };
+  }
+  return {
+    ok: false,
+    status: response.status,
+    reason: classifyBrevoFailure(response.status, body),
+  };
 };
+
+async function readProviderBody(
+  response: Response,
+): Promise<Record<string, unknown>> {
+  try {
+    const body: unknown = await response.json();
+    return body && typeof body === "object"
+      ? (body as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function isMessageId(value: unknown): value is string {
+  return typeof value === "string" && /^<[\w.@+-]{1,200}>$/.test(value);
+}
+
+/**
+ * Reduces a Brevo error to a fixed label. The provider's own message can quote
+ * email addresses, so it is only inspected here and is never returned or logged.
+ */
+export function classifyBrevoFailure(
+  status: number,
+  body: Record<string, unknown>,
+): BrevoFailureReason {
+  const code = typeof body.code === "string" ? body.code : "";
+  const message = typeof body.message === "string" ? body.message : "";
+  if (status === 429) return "rate_limited";
+  if (status >= 500) return "provider_unavailable";
+  if (code === "not_enough_credits") return "no_credits";
+  if (code === "account_under_validation") return "account_not_active";
+  if (status === 401)
+    return /\bIP\b/i.test(message) ? "ip_not_authorised" : "api_key_rejected";
+  if (status === 402) return "no_credits";
+  if (status === 403 && /\bactivated\b/i.test(message))
+    return "account_not_active";
+  if (/\bsender\b|\bdomain\b/i.test(message)) return "sender_rejected";
+  return "rejected";
+}
 
 export function createContactPostHandler(dependencies: ContactApiDependencies) {
   return async function POST(request: Request): Promise<Response> {
@@ -172,27 +249,65 @@ export function createContactPostHandler(dependencies: ContactApiDependencies) {
       configuration,
       new Date(dependencies.now()),
     );
-    try {
-      const internal = await dependencies.transport({
-        apiKey: configuration.apiKey,
-        message: messages.internal,
-      });
-      if (!internal.ok) return providerFailure();
-      const acknowledgement = await dependencies.transport({
-        apiKey: configuration.apiKey,
-        message: messages.acknowledgement,
-      });
-      if (!acknowledgement.ok) return providerFailure();
-    } catch {
-      return providerFailure();
-    }
+    const deliver = (
+      email: ContactDeliveryEvent["email"],
+      message: BrevoMessage,
+    ) => deliverMessage(dependencies, configuration.apiKey, email, message);
 
+    // The acknowledgement says the enquiry was received, so it is only sent
+    // once Brevo has accepted Demand PR's own copy.
+    if (!(await deliver("internal", messages.internal)))
+      return providerFailure();
+
+    // Demand PR has the enquiry by now. Reporting a failure would prompt the
+    // visitor to send it again, so only the confirmation wording changes.
+    const acknowledged = await deliver(
+      "acknowledgement",
+      messages.acknowledgement,
+    );
     return jsonResponse(200, {
       ok: true,
-      message:
-        "Your enquiry has been sent to Demand PR. A confirmation email is on its way.",
+      message: acknowledged
+        ? "Your enquiry has been sent to Demand PR. A confirmation email is on its way."
+        : "Your enquiry has been sent to Demand PR. Your confirmation email may not arrive, but there is no need to submit the form again.",
     });
   };
+}
+
+async function deliverMessage(
+  { transport, log }: Pick<ContactApiDependencies, "transport" | "log">,
+  apiKey: string,
+  email: ContactDeliveryEvent["email"],
+  message: BrevoMessage,
+): Promise<boolean> {
+  try {
+    const result = await transport({ apiKey, message });
+    log({
+      event: "contact_delivery",
+      email,
+      outcome: result.ok ? "accepted" : "failed",
+      status: result.status,
+      ...(result.messageId ? { messageId: result.messageId } : {}),
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+    return result.ok;
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "TimeoutError";
+    log({
+      event: "contact_delivery",
+      email,
+      outcome: "failed",
+      reason: timedOut ? "timeout" : "network_error",
+    });
+    return false;
+  }
+}
+
+/** Writes one line of JSON. Events hold no visitor data and no credentials. */
+export function logContactDelivery(event: ContactDeliveryEvent) {
+  const line = JSON.stringify(event);
+  if (event.outcome === "failed") console.error(line);
+  else console.info(line);
 }
 
 function isAllowedOrigin(request: Request, origin: string) {
@@ -303,6 +418,11 @@ function escapeHtml(value: string) {
     .replaceAll("'", "&#39;");
 }
 
+/** Brevo rejects the whole email when a display name exceeds its limit. */
+function providerName(value: string) {
+  return [...value].slice(0, BREVO_MAX_NAME_LENGTH).join("").trim();
+}
+
 function brandedHtml(title: string, content: string) {
   return `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>@media(max-width:600px){.card{padding:24px!important}.brand{font-size:18px!important}}</style></head><body style="margin:0;background:#f8f1e8;font-family:Arial,Helvetica,sans-serif;color:#32141b"><div style="display:none;max-height:0;overflow:hidden">Demand PR Ltd — ${escapeHtml(title)}</div><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" style="max-width:640px;background:#ffffff;border-top:6px solid #6a1b2d"><tr><td class="card" style="padding:36px"><div class="brand" style="color:#32141b;font-size:20px;font-weight:800;letter-spacing:.08em">Demand <span style="color:#6a1b2d">PR</span> <span style="color:#d4b16a">Ltd</span></div><h1 style="color:#32141b;font-size:26px;line-height:1.25">${escapeHtml(title)}</h1>${content}<p style="margin-top:32px;border-top:1px solid #e3d4c6;padding-top:20px;color:#6a1b2d;font-weight:700">Connecting Business. Enabling Growth. Delivering Opportunities.</p></td></tr></table></td></tr></table></body></html>`;
 }
@@ -341,12 +461,19 @@ function buildMessages(
   const firstName = payload.fullName.split(/\s+/)[0] || payload.fullName;
   const acknowledgementText = `Hello ${firstName},\n\nThank you for contacting Demand PR. We confirm receipt of your enquiry about ${interest}, with target-market context: ${payload.targetMarkets}.\n\nFor your privacy, do not reply to this acknowledgement with sensitive information.\n\nDemand PR Ltd\nConnecting Business. Enabling Growth. Delivering Opportunities.`;
   const acknowledgementContent = `<p>Hello ${escapeHtml(firstName)},</p><p>Thank you for contacting Demand PR. We confirm receipt of your enquiry about <strong>${escapeHtml(interest)}</strong>, with target-market context: ${escapeHtml(payload.targetMarkets)}.</p><p>For your privacy, do not reply to this acknowledgement with sensitive information.</p>`;
-  const sender = { email: config.senderEmail, name: config.senderName };
+  const sender = {
+    email: config.senderEmail,
+    name: providerName(config.senderName),
+  };
+  const visitor = {
+    email: payload.workEmail,
+    name: providerName(payload.fullName),
+  };
   return {
     internal: {
       sender,
       to: [{ email: config.recipient, name: "Demand PR enquiries" }],
-      replyTo: { email: payload.workEmail, name: payload.fullName },
+      replyTo: visitor,
       subject: `New Demand PR enquiry — ${interest}`,
       textContent: internalText,
       htmlContent: brandedHtml(
@@ -356,7 +483,7 @@ function buildMessages(
     },
     acknowledgement: {
       sender,
-      to: [{ email: payload.workEmail, name: payload.fullName }],
+      to: [visitor],
       subject: "Demand PR — we received your enquiry",
       textContent: acknowledgementText,
       htmlContent: brandedHtml(

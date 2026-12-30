@@ -25,7 +25,20 @@ The contact form posts only to the same-origin `/api/contact` server route. Conf
 - `BREVO_SENDER_NAME`: the public sender name, normally `Demand PR Ltd`.
 - `DEMANDPR_CONTACT_RECIPIENT`: the internal enquiry mailbox, `customercare@demandpr.org`.
 
-The route revalidates all fields, escapes enquiry content before HTML rendering, rejects cross-origin/oversized/fast/honeypot submissions, applies a bounded per-instance rate limit, returns no-store responses and never logs contact data or provider errors. The in-memory limit is defence in depth rather than a globally consistent serverless quota; add a managed distributed limiter or challenge service if abuse volume outgrows this launch profile.
+The route revalidates all fields, escapes enquiry content before HTML rendering, rejects cross-origin/oversized/fast/honeypot submissions, applies a bounded per-instance rate limit, returns no-store responses and never logs contact data, credentials or raw provider errors. The in-memory limit is defence in depth rather than a globally consistent serverless quota; add a managed distributed limiter or challenge service if abuse volume outgrows this launch profile.
+
+Each Brevo call writes one `contact_delivery` line to the Vercel runtime log with the email (`internal` or `acknowledgement`), outcome, HTTP status and either Brevo's message ID or a fixed failure label. Check it first when enquiries stop arriving:
+
+- `ip_not_authorised`: Brevo is blocking the server's address. Vercel's outgoing addresses change, and Brevo can switch on blocking for API keys by itself after 30 days without a new address. In Brevo, open **Settings > Security > Authorized IPs** and deactivate blocking for API keys, or give the project a static outgoing address and authorise it. Deactivating blocking means the API key alone protects the account, so rotate the key if it is ever exposed.
+- `api_key_rejected`: `BREVO_API_KEY` is wrong, deleted or expired.
+- `no_credits` or `account_not_active`: the Brevo account needs credits or activation.
+- `sender_rejected`: `BREVO_SENDER_EMAIL` or its domain is not verified in that Brevo account.
+- `rejected`: Brevo refused the request for another reason; use the HTTP status and Brevo's own logs.
+- `rate_limited`, `provider_unavailable`, `timeout` or `network_error`: usually temporary. After a timeout, check Brevo's logs, because it may still have accepted the email.
+
+An `accepted` line means Brevo took the message, not that it reached an inbox. Look up its message ID in Brevo's transactional logs to confirm delivery.
+
+The acknowledgement is only sent once Brevo has accepted the internal notification. If only the acknowledgement fails, the visitor is told that the enquiry was sent without a confirmation email, so they do not submit it twice.
 
 After changing contact delivery configuration, submit a controlled test enquiry and verify both Brevo provider acceptances: the internal notification and the user acknowledgement. Do not print the API key, request body, personal data or raw provider response in deployment logs or CI.
 
